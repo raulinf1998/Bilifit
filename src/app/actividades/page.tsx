@@ -6,6 +6,7 @@ import { Camera, Heart, Image as ImageIcon, Plus, Search, Trash2, X } from 'luci
 import { useActiveAccount } from '@/components/AccountProvider';
 import ImageUploadControl from '@/components/ImageUploadControl';
 import ActivityDurationInput from '@/components/ActivityDurationInput';
+import { activityLocalDate, replaceActivityLocalDate } from '@/lib/activity-date';
 import { parseActivityDuration, splitActivityDuration } from '@/lib/activity-duration';
 import { RangeSummary } from '@/components/RangeSummary';
 import { SportBadge } from '@/components/SportBadge';
@@ -111,6 +112,8 @@ export default function ActivitiesPage() {
   const [mSport, setMSport] = useState<SportType>('running');
   const [duration, setDuration] = useState(() => splitActivityDuration(45 * 60));
   const [manualError, setManualError] = useState<string | null>(null);
+  const [manualDate, setManualDate] = useState('');
+  const [creatingManual, setCreatingManual] = useState(false);
   const [distanceKm, setDistanceKm] = useState(8);
   const [elevationGain, setElevationGain] = useState(120);
   const [avgHr, setAvgHr] = useState('');
@@ -153,34 +156,43 @@ export default function ActivitiesPage() {
     e.preventDefault();
     const durationSec = parseActivityDuration(duration);
     if (durationSec === null || durationSec < 1) { setManualError('Introduce una duración válida entre 1 segundo y 7 días.'); return; }
+    const startedAt = replaceActivityLocalDate(new Date(), manualDate);
+    if (!startedAt) { setManualError('Introduce una fecha de actividad válida.'); return; }
     setManualError(null);
-    const res = await fetch('/api/activities', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title,
-        sport: mSport,
-        durationSec,
-        distanceKm: mSport === 'strength' ? 0 : distanceKm,
-        elevationGain: mSport === 'strength' ? 0 : elevationGain,
-        avgHr: avgHr ? Number(avgHr) : null,
-        avgWatts: avgWatts ? Number(avgWatts) : null,
-        rpe,
-        gearId: gearId || null,
-        doneTogether,
-        description,
-        images: manualImages,
-      }),
-    });
-    if (res.ok) {
+    setCreatingManual(true);
+    try {
+      const res = await fetch('/api/activities', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title, sport: mSport, startedAt, localDate: manualDate, durationSec,
+          distanceKm: mSport === 'strength' ? 0 : distanceKm,
+          elevationGain: mSport === 'strength' ? 0 : elevationGain,
+          avgHr: avgHr ? Number(avgHr) : null,
+          avgWatts: avgWatts ? Number(avgWatts) : null,
+          rpe, gearId: gearId || null, doneTogether, description, images: manualImages,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => null);
+        setManualError(data?.error || 'No se pudo guardar la actividad.');
+        return;
+      }
       setTitle('');
       setDescription('');
       setManualImages([]);
       setDoneTogether(false);
       setShowManual(false);
-      // Si hay una franja activa, saltar a hoy para que la sesión recién creada sea visible
-      if (rangeMode !== 'all') setAnchorKey(todayKey());
-      await load();
+      // Mostrar el día elegido, no necesariamente el de hoy.
+      if (rangeMode !== 'all' && anchorKey !== manualDate) {
+        setAnchorKey(manualDate); // el efecto recarga con el nuevo intervalo
+      } else {
+        await load();
+      }
+    } catch {
+      setManualError('Error de conexión al guardar la actividad.');
+    } finally {
+      setCreatingManual(false);
     }
   }
 
@@ -227,7 +239,7 @@ export default function ActivitiesPage() {
 
         <button
           type="button"
-          onClick={() => setShowManual((v) => !v)}
+          onClick={() => { if (!showManual) { setManualDate(activityLocalDate(new Date())); setManualError(null); } setShowManual((v) => !v); }}
           className="inline-flex items-center gap-2 rounded-xl bg-primary hover:bg-primaryhover px-4 py-2.5 text-sm font-semibold text-onprimary transition-colors"
         >
           {showManual ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
@@ -271,6 +283,11 @@ export default function ActivitiesPage() {
               />
             </div>
 
+            <div>
+              <label htmlFor="manual-activity-date" className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>Fecha de realización</label>
+              <input id="manual-activity-date" type="date" required value={manualDate} onChange={(e) => setManualDate(e.target.value)} className="w-full rounded-lg border px-3 py-2 text-sm" style={{ background: 'var(--bg-card-elevated)', borderColor: 'var(--border-subtle)' }} />
+              <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>Se usa la hora actual en tu zona horaria.</p>
+            </div>
             <div>
               <ActivityDurationInput value={duration} onChange={setDuration} />
               {manualError && <p role="alert" className="mt-1 text-xs text-rose-500">{manualError}</p>}
@@ -405,9 +422,10 @@ export default function ActivitiesPage() {
           <div className="flex justify-end">
             <button
               type="submit"
+              disabled={creatingManual}
               className="rounded-xl bg-emerald-600 hover:bg-emerald-500 px-5 py-2 text-sm font-semibold text-white"
             >
-              Guardar Actividad
+              {creatingManual ? 'Guardando…' : 'Guardar Actividad'}
             </button>
           </div>
         </form>

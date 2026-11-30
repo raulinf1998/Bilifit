@@ -36,6 +36,8 @@ import { restLapKey } from '@/lib/manual-rest';
 import { computeRetainedKmSplits } from '@/lib/rest-splits';
 import { computeBestEfforts, computeHeartRateZones, computePaceZones, computeTerrainBreakdown } from '@/lib/analytics';
 import ActivityDurationInput from '@/components/ActivityDurationInput';
+import { activityLocalDate, replaceActivityLocalDate } from '@/lib/activity-date';
+import { buildDefaultActivityTitleForDate, hasConcreteActivityName } from '@/lib/activity-naming';
 import { parseActivityDuration, splitActivityDuration } from '@/lib/activity-duration';
 import { PowerZonesChart, TelemetryChart, ZoneBarsChart } from '@/components/Charts';
 import ImageLightboxModal from '@/components/ImageLightboxModal';
@@ -149,6 +151,7 @@ export default function ActivityDetailPage() {
   const [elevationNotice, setElevationNotice] = useState<{ tone: 'ok' | 'warn'; text: string } | null>(null);
 
   const [title, setTitle] = useState('');
+  const [activityDate, setActivityDate] = useState('');
   const [sport, setSport] = useState<SportType>('running');
   const [worldName, setWorldName] = useState('');
   const [gearId, setGearId] = useState('');
@@ -235,6 +238,7 @@ export default function ActivityDetailPage() {
     if (actRes?.activity) {
       setActivity(actRes.activity);
       setTitle(actRes.activity.title);
+      setActivityDate(activityLocalDate(actRes.activity.startedAt));
       setSport(actRes.activity.sport);
       setWorldName(actRes.activity.worldName ?? '');
       setGearId(actRes.activity.gearId ?? '');
@@ -294,6 +298,7 @@ export default function ActivityDetailPage() {
   function openEditMode(scrollToEditor = false) {
     if (activity) {
       setTitle(activity.title);
+      setActivityDate(activityLocalDate(activity.startedAt));
       setSport(activity.sport);
       setWorldName(activity.worldName ?? '');
       setGearId(activity.gearId ?? '');
@@ -360,6 +365,8 @@ export default function ActivityDetailPage() {
       setSaveError('Introduce una duración válida entre 1 segundo y 7 días.');
       return;
     }
+    const startedAt = activity ? replaceActivityLocalDate(activity.startedAt, activityDate) : null;
+    if (!startedAt) { setSaveError('Introduce una fecha de actividad válida.'); return; }
     setSavingEdit(true);
     setSaveError(null);
     const includeStrength =
@@ -390,8 +397,10 @@ export default function ActivityDetailPage() {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          title,
+          title: activity && activityDate !== activityLocalDate(activity.startedAt) && title === activity.title && !hasConcreteActivityName(title)
+            ? buildDefaultActivityTitleForDate(sport, activityDate) : title,
           sport,
+          ...(activity && startedAt !== new Date(activity.startedAt).toISOString() ? { startedAt } : {}),
           ...(activity && sport !== activity.sport ? { subSport: defaultSubSportForSport(sport) } : {}),
           worldName: sport === 'mywhoosh' || worldName ? worldName || null : null,
           gearId: gearId || null,
@@ -1108,6 +1117,11 @@ export default function ActivityDetailPage() {
                   <option key={g.id} value={g.id}>{g.name}</option>
                 ))}
               </select>
+            </div>
+            <div>
+              <label htmlFor="edit-activity-date" className="block text-xs mb-1" style={{ color: 'var(--text-secondary)' }}>Fecha de realización</label>
+              <input id="edit-activity-date" type="date" required value={activityDate} onChange={(e) => setActivityDate(e.target.value)} className="w-full rounded-lg border px-3 py-2 text-sm" style={{ background: 'var(--bg-card-elevated)', borderColor: 'var(--border-subtle)' }} />
+              <p className="mt-1 text-[11px]" style={{ color: 'var(--text-muted)' }}>Se conserva la hora local, salvo ajustes por cambios de horario.</p>
             </div>
             <div>
               <ActivityDurationInput value={duration} onChange={setDuration} />

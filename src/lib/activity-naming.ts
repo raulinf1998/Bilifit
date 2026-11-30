@@ -136,6 +136,13 @@ export function formatActivityDateForTitle(startedAt: string): string {
   });
 }
 
+/** Nombre automático para un día de calendario ya elegido en el navegador. */
+export function buildDefaultActivityTitleForDate(sport: SportType, date: string): string {
+  const d = new Date(`${date}T12:00:00.000Z`);
+  const label = d.toLocaleDateString('es-ES', { timeZone: 'UTC', day: '2-digit', month: 'short', year: 'numeric' });
+  return `${sportLabel(sport)} · ${label}`;
+}
+
 export function buildDefaultActivityTitle(sport: SportType, startedAt: string): string {
   return `${sportLabel(sport)} · ${formatActivityDateForTitle(startedAt)}`;
 }
