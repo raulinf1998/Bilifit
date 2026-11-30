@@ -5935,3 +5935,71 @@ test('La telemetría conservada no rellena sensores desde el interior del descan
   assert.equal(chunks[1][0].hr, undefined);
   assert.ok(chunks[1].every(p => p.hr !== 200 && p.speed === 10));
 });
+
+test('Fecha de actividad: día local, validación y conservación de hora al cambiar de fecha', async () => {
+  const { activityLocalDate, replaceActivityLocalDate, normalizeActivityTimestamp } = await import('../src/lib/activity-date');
+  const oldTz = process.env.TZ;
+  try {
+    process.env.TZ = 'Europe/Madrid';
+    const original = '2026-01-15T22:30:12.345Z'; // 23:30 local
+    assert.equal(activityLocalDate(original), '2026-01-15');
+    assert.equal(replaceActivityLocalDate(original, '2026-01-15'), original);
+    const summer = replaceActivityLocalDate(original, '2026-07-14');
+    assert.equal(summer, '2026-07-14T21:30:12.345Z');
+    assert.equal(activityLocalDate(summer!), '2026-07-14');
+    assert.equal(replaceActivityLocalDate(original, '2026-02-30'), null);
+    assert.equal(replaceActivityLocalDate(original, ''), null);
+    assert.equal(normalizeActivityTimestamp('2026-02-30T10:00:00Z'), null);
+    assert.equal(normalizeActivityTimestamp('2026-01-01T24:00:00Z'), null);
+    assert.equal(normalizeActivityTimestamp('2026-01-01T10:00:00'), null);
+    assert.equal(normalizeActivityTimestamp(null), null);
+    assert.equal(normalizeActivityTimestamp('2026-07-14T23:30:12+02:00'), '2026-07-14T21:30:12.000Z');
+  } finally { if (oldTz === undefined) delete process.env.TZ; else process.env.TZ = oldTz; }
+});
+
+test('Crear y editar fecha de actividad persiste por cuenta y sobrevive a una reimportación', async () => {
+  const { POST, GET: LIST } = await import('../src/app/api/activities/route');
+  const { PATCH, GET } = await import('../src/app/api/activities/[id]/route');
+  const { refreshActivityFromSource } = await import('../src/lib/db');
+  const makeRequest = (body: unknown, method = 'POST', url = 'http://localhost/api/activities', headers: Record<string, string> = {}) =>
+    new NextRequest(url, { method, headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+  const localTitle = await POST(makeRequest({ sport: 'running', durationSec: 60, startedAt: '2025-01-14T23:30:00Z', localDate: '2025-01-15' }));
+  assert.equal(localTitle.status, 201);
+  const titledActivity = (await localTitle.json()).activity;
+  assert.match(titledActivity.title, /15 ene 2025/);
+  deleteActivity(titledActivity.id);
+  const bad = await POST(makeRequest({ sport: 'running', durationSec: 60, startedAt: '2026-02-30' }));
+  assert.equal(bad.status, 400);
+  const created = await POST(makeRequest({ sport: 'running', title: 'Fecha elegida', durationSec: 1200, distanceKm: 3, startedAt: '2025-01-15T08:45:32+01:00' }));
+  assert.equal(created.status, 201);
+  const original = (await created.json()).activity;
+  const id = original.id;
+  const context = { params: Promise.resolve({ id }) };
+  try {
+    assert.equal(original.startedAt, '2025-01-15T07:45:32.000Z');
+    const db = getDb();
+    const segmentId = 'seg_fecha_prueba';
+    db.prepare('INSERT INTO segments (id, name, sport, distance_meters, start_lat, start_lon, end_lat, end_lon, polyline, points_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(segmentId, 'Prueba fecha', 'running', 100, 43, -5, 43, -5, 'abc', '[]', new Date().toISOString());
+    db.prepare('INSERT INTO segment_efforts (id, segment_id, activity_id, duration_sec, avg_speed_ms, started_at) VALUES (?, ?, ?, ?, ?, ?)').run('eff_fecha_prueba', segmentId, id, 60, 2, original.startedAt);
+    const url = 'http://localhost/api/activities/' + id;
+    const badPatch = await PATCH(makeRequest({ startedAt: '2026-02-30' }, 'PATCH', url), context);
+    assert.equal(badPatch.status, 400);
+    assert.equal(getActivityById(id)?.startedAt, original.startedAt);
+    const otherAccount = await PATCH(makeRequest({ startedAt: '2025-09-10T08:45:32+02:00' }, 'PATCH', url, { cookie: 'bilifit-account=pequenaja' }), context);
+    assert.equal(otherAccount.status, 404);
+    const edited = await PATCH(makeRequest({ startedAt: '2025-09-10T08:45:32+02:00' }, 'PATCH', url), context);
+    assert.equal(edited.status, 200);
+    const updated = (await edited.json()).activity;
+    assert.equal(updated.startedAt, '2025-09-10T06:45:32.000Z');
+    assert.equal(updated.durationSec, original.durationSec);
+    assert.equal(updated.distanceMeters, original.distanceMeters);
+    assert.deepEqual(updated.points, original.points);
+    assert.equal((await (await GET(new NextRequest(url), context)).json()).activity.startedAt, updated.startedAt);
+    const effort = db.prepare('SELECT started_at FROM segment_efforts WHERE id = ?').get('eff_fecha_prueba') as { started_at: string };
+    assert.equal(effort.started_at, updated.startedAt);
+    const filtered = (await (await LIST(new NextRequest('http://localhost/api/activities?from=2025-09-10T00:00:00Z&to=2025-09-11T00:00:00Z'))).json()).activities;
+    assert.ok(filtered.some((a: { id: string }) => a.id === id));
+    assert.equal(refreshActivityFromSource(id, { ...original, startedAt: '2025-01-15T07:45:32.000Z' })?.startedAt, updated.startedAt);
+    db.prepare('DELETE FROM segments WHERE id = ?').run(segmentId);
+  } finally { deleteActivity(id); }
+});

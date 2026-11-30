@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { withAccount } from '@/lib/account-context';
+import { normalizeActivityTimestamp } from '@/lib/activity-date';
 import { MAX_ACTIVITY_DURATION_SEC } from '@/lib/activity-duration';
-import { resolveActivityTitle } from '@/lib/activity-naming';
+import { buildDefaultActivityTitleForDate, hasConcreteActivityName, resolveActivityTitle } from '@/lib/activity-naming';
 import { createActivity, getAthleteProfile, listActivities } from '@/lib/db';
 import { estimateActivityTSS } from '@/lib/metrics';
 import { sanitizeImageList } from '@/lib/uploads';
@@ -44,8 +45,14 @@ export async function POST(req: NextRequest) {
       const body = await req.json();
       const sport = (body.sport || 'running') as SportType;
       const rawTitle = String(body.title || '').trim();
-      const startedAt = body.startedAt ? new Date(body.startedAt).toISOString() : new Date().toISOString();
-      const title = resolveActivityTitle(rawTitle, sport, startedAt);
+      const startedAt = body.startedAt === undefined ? new Date().toISOString() : normalizeActivityTimestamp(body.startedAt);
+      if (!startedAt) return NextResponse.json({ error: 'Introduce una fecha de actividad válida.' }, { status: 400 });
+      if (body.localDate !== undefined && (typeof body.localDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(body.localDate) || !normalizeActivityTimestamp(body.localDate))) {
+        return NextResponse.json({ error: 'Introduce una fecha de actividad válida.' }, { status: 400 });
+      }
+      const title = body.localDate && !hasConcreteActivityName(rawTitle)
+        ? buildDefaultActivityTitleForDate(sport, body.localDate)
+        : resolveActivityTitle(rawTitle, sport, startedAt);
 
       const profile = getAthleteProfile();
       const rawDuration = body.durationSec !== undefined ? Number(body.durationSec) : Math.round(Number(body.durationMin ?? 45) * 60);

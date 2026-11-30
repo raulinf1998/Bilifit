@@ -6,7 +6,8 @@ import { currentAccountId } from '@/lib/account-context';
 import { resolveManualRests, restLapKey } from '@/lib/manual-rest';
 import { summarizeRetainedChunks } from '@/lib/rest-summary';
 import type { AccountId } from '@/lib/accounts';
-import { hasConcreteActivityName, resolveActivityTitle } from '@/lib/activity-naming';
+import { normalizeActivityTimestamp } from '@/lib/activity-date';
+import { buildDefaultActivityTitle, hasConcreteActivityName, resolveActivityTitle } from '@/lib/activity-naming';
 import {
   computeTrimmedActivityData,
   previewActivityTrim,
@@ -642,6 +643,7 @@ function initSchema(db: Database.Database) {
   ensureColumn(db, 'activities', 'done_together', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'activities', 'exclude_paused_time', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'activities', 'excluded_laps_json', "TEXT NOT NULL DEFAULT '[]'");
+  ensureColumn(db, 'activities', 'started_at_edited', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'activities', 'trimmed', 'INTEGER NOT NULL DEFAULT 0');
   ensureColumn(db, 'activities', 'images_json', 'TEXT');
   ensureColumn(db, 'activities', 'routine_id', 'TEXT');
@@ -1295,9 +1297,11 @@ export function refreshActivityFromSource(existingId: string, incoming: RefreshA
         ? incoming.subSport
         : defaultSubSportForSport(nextSport);
 
-  const nextTitle = hasConcreteActivityName(existing.title)
+  const dateEdited = Boolean((db.prepare('SELECT started_at_edited FROM activities WHERE id = ?').get(existingId) as { started_at_edited: number }).started_at_edited);
+  const refreshedStartedAt = existing.trimmed || dateEdited ? existing.startedAt : incoming.startedAt || existing.startedAt;
+  const nextTitle = hasConcreteActivityName(existing.title) || (dateEdited && !hasConcreteActivityName(incoming.title))
     ? existing.title
-    : resolveActivityTitle(incoming.title, nextSport, existing.trimmed ? existing.startedAt : incoming.startedAt);
+    : resolveActivityTitle(incoming.title, nextSport, refreshedStartedAt);
 
   const nextWorldName = existing.worldName ?? incoming.worldName ?? null;
   const nextDescription = existing.description && existing.description.trim() ? existing.description : incoming.description ?? null;
@@ -1394,7 +1398,7 @@ export function refreshActivityFromSource(existingId: string, incoming: RefreshA
     nextSubSport,
     nextTitle,
     nextDescription,
-    incoming.startedAt || existing.startedAt,
+    refreshedStartedAt,
     nextDurationSec,
     nextMovingTimeSec,
     nextDistance,
@@ -1448,6 +1452,7 @@ export function updateActivity(
   id: string,
   patch: Partial<{
     title: string;
+    startedAt: string;
     sport: SportType;
     subSport: string | null;
     description: string | null;
@@ -1467,6 +1472,13 @@ export function updateActivity(
   if (!existing) return null;
 
   const db = getDb();
+  const normalizedDate = patch.startedAt !== undefined ? normalizeActivityTimestamp(patch.startedAt) : undefined;
+  if (normalizedDate === null) throw new Error('Introduce una fecha de actividad válida.');
+  const nextStartedAt = normalizedDate ?? existing.startedAt;
+  const dateChanged = nextStartedAt !== existing.startedAt;
+  const submittedTitle = patch.title ?? existing.title;
+  const nextTitle = dateChanged && submittedTitle === existing.title && existing.title === buildDefaultActivityTitle(existing.sport, existing.startedAt)
+    ? buildDefaultActivityTitle(patch.sport ?? existing.sport, nextStartedAt) : submittedTitle;
   const nextSport = patch.sport ?? existing.sport;
   const sportChanged = Boolean(patch.sport && patch.sport !== existing.sport);
   const nextRpe = patch.rpe !== undefined ? patch.rpe : existing.rpe ?? null;
@@ -1599,31 +1611,36 @@ export function updateActivity(
         )
       : existing.tss;
 
-  db.prepare(`
-      UPDATE activities
-      SET title = ?, sport = ?, sub_sport = ?, description = ?, rpe = ?, gear_id = ?, world_name = ?, tss = ?, done_together = ?, exclude_paused_time = ?, images_json = ?, strength_logs_json = ?, total_volume_kg = ?, duration_sec = ?, moving_time_sec = ?, calories = ?, avg_speed_ms = ?, excluded_laps_json = COALESCE(?, excluded_laps_json)
-      WHERE id = ?
-    `).run(
-    patch.title ?? existing.title,
-    nextSport,
-    nextSubSport,
-    nextDescription,
-    nextRpe,
-    patch.gearId !== undefined ? patch.gearId : existing.gearId ?? null,
-    patch.worldName !== undefined ? patch.worldName : existing.worldName ?? null,
-    nextTss,
-    nextDoneTogether ? 1 : 0,
-    nextExcludePaused ? 1 : 0,
-    JSON.stringify(nextImages),
-    JSON.stringify(nextStrengthLogs),
-    nextTotalVolumeKg,
-    nextDurationSec,
-    nextMovingTimeSec,
-    nextCalories,
-    nextAvgSpeedMs,
-    restKeys !== undefined ? JSON.stringify(restKeys) : null,
-    id
-  );
+  db.transaction(() => {
+    db.prepare(`
+        UPDATE activities
+        SET title = ?, started_at = ?, started_at_edited = CASE WHEN ? THEN 1 ELSE started_at_edited END, sport = ?, sub_sport = ?, description = ?, rpe = ?, gear_id = ?, world_name = ?, tss = ?, done_together = ?, exclude_paused_time = ?, images_json = ?, strength_logs_json = ?, total_volume_kg = ?, duration_sec = ?, moving_time_sec = ?, calories = ?, avg_speed_ms = ?, excluded_laps_json = COALESCE(?, excluded_laps_json)
+        WHERE id = ?
+      `).run(
+      nextTitle,
+      nextStartedAt,
+      dateChanged ? 1 : 0,
+      nextSport,
+      nextSubSport,
+      nextDescription,
+      nextRpe,
+      patch.gearId !== undefined ? patch.gearId : existing.gearId ?? null,
+      patch.worldName !== undefined ? patch.worldName : existing.worldName ?? null,
+      nextTss,
+      nextDoneTogether ? 1 : 0,
+      nextExcludePaused ? 1 : 0,
+      JSON.stringify(nextImages),
+      JSON.stringify(nextStrengthLogs),
+      nextTotalVolumeKg,
+      nextDurationSec,
+      nextMovingTimeSec,
+      nextCalories,
+      nextAvgSpeedMs,
+      restKeys !== undefined ? JSON.stringify(restKeys) : null,
+      id
+    );
+    if (dateChanged) db.prepare('UPDATE segment_efforts SET started_at = ? WHERE activity_id = ?').run(nextStartedAt, id);
+  })();
 
   if (sportChanged && existing.points.length > 1) {
     // Re-emparejar esfuerzos con los segmentos del nuevo deporte
@@ -1639,8 +1656,8 @@ export function updateActivity(
       const effort = matchPointsToSegment(
         {
           id,
-          title: patch.title ?? existing.title,
-          startedAt: existing.startedAt,
+          title: nextTitle,
+          startedAt: nextStartedAt,
           sport: nextSport,
           worldName: patch.worldName !== undefined ? patch.worldName : existing.worldName ?? null,
         },

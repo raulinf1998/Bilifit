@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { normalizeActivityTimestamp } from '@/lib/activity-date';
 import { withAccount } from '@/lib/account-context';
 import { deleteActivity, getActivityById, updateActivity } from '@/lib/db';
 import { computePowerCurve } from '@/lib/metrics';
@@ -51,7 +52,10 @@ export async function PATCH(req: NextRequest, context: { params: Promise<{ id: s
       if (body.excludedLapKeys !== undefined && !Array.isArray(body.excludedLapKeys)) {
         return NextResponse.json({ error: 'Selección de segmentos no válida.' }, { status: 400 });
       }
+      const startedAt = body.startedAt === undefined ? undefined : normalizeActivityTimestamp(body.startedAt);
+      if (startedAt === null) return NextResponse.json({ error: 'Introduce una fecha de actividad válida.' }, { status: 400 });
       const updated = updateActivity(id, {
+        startedAt,
         title: typeof body.title === 'string' ? body.title.trim() : undefined,
         sport: body.sport as SportType | undefined,
         subSport: body.subSport,
