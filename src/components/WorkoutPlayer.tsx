@@ -49,6 +49,7 @@ import {
   resolveIsPerDumbbell,
 } from '@/lib/home-workouts';
 import { formatDurationClock } from '@/lib/metrics';
+import { guardWorkoutNavigation } from '@/lib/workout-navigation';
 import type { RoutineExerciseItem, StrengthSessionPrefill, StrengthSetLog } from '@/types';
 
 export interface LastExerciseLogRef {
@@ -131,8 +132,13 @@ export default function WorkoutPlayer({
   const [uploadingWorkoutImg, setUploadingWorkoutImg] = useState(false);
   const [workoutImgError, setWorkoutImgError] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<'finish' | 'discard' | null>(null);
+  const navigationGuardRef = useRef<ReturnType<typeof guardWorkoutNavigation> | null>(null);
+  const backRequestedRef = useRef(false);
+  const savingRef = useRef(false);
+
   const [finishError, setFinishError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  savingRef.current = saving;
   const workoutFileRef = useRef<HTMLInputElement | null>(null);
 
   const [localExerciseImages, setLocalExerciseImages] = useState<Record<string, string | null>>({});
@@ -272,12 +278,38 @@ export default function WorkoutPlayer({
     setRestBeeped(false);
   }
 
+  // El botón atrás del navegador/móvil no debe desmontar el entrenamiento.
+  useEffect(() => {
+    // Aplazar la instalación evita dejar una navegación asíncrona pendiente durante
+    // el montaje/desmontaje de comprobación de React Strict Mode.
+    let guard: ReturnType<typeof guardWorkoutNavigation> | null = null;
+    const timer = window.setTimeout(() => {
+      guard = guardWorkoutNavigation(window, () => {
+        if (savingRef.current) return;
+        backRequestedRef.current = true;
+        setFinishError(null);
+        setConfirmAction('discard');
+      });
+      navigationGuardRef.current = guard;
+    }, 0);
+    return () => {
+      window.clearTimeout(timer);
+      guard?.release();
+      if (navigationGuardRef.current === guard) navigationGuardRef.current = null;
+    };
+  }, []);
+
+  function dismissConfirmation() {
+    backRequestedRef.current = false;
+    setConfirmAction(null);
+  }
+
   // Cerrar popup de confirmación con Escape si no se está guardando
   useEffect(() => {
     if (!confirmAction) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !saving) {
-        setConfirmAction(null);
+        dismissConfirmation();
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -449,6 +481,7 @@ export default function WorkoutPlayer({
   }, 0);
 
   async function finishWorkout() {
+    savingRef.current = true;
     setSaving(true);
     setFinishError(null);
     const completedLogs: StrengthSetLog[] = logs
@@ -479,7 +512,8 @@ export default function WorkoutPlayer({
       });
       if (res.ok) {
         forgetSessionDraft();
-        setConfirmAction(null);
+        navigationGuardRef.current?.release();
+        dismissConfirmation();
         onCompleted();
       } else {
         setFinishError('No se pudo guardar el entrenamiento. Inténtalo de nuevo.');
@@ -487,20 +521,15 @@ export default function WorkoutPlayer({
     } catch {
       setFinishError('Error de conexión al guardar el entrenamiento.');
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   }
 
   function handleRequestClose() {
-    if (completedSets > 0 || elapsedSec >= 10 || workoutImages.length > 0) {
-      setFinishError(null);
-      setConfirmAction('discard');
-      return;
-    }
-    // Cierre trivial (nada hecho y casi sin tiempo): se descarta el ancla para que
-    // la próxima sesión de esta rutina no arrastre este rato perdido.
-    forgetSessionDraft();
-    onClose();
+    backRequestedRef.current = false;
+    setFinishError(null);
+    setConfirmAction('discard');
   }
 
   function resetSessionClock() {
@@ -1097,7 +1126,7 @@ export default function WorkoutPlayer({
           aria-modal="true"
           aria-labelledby="workout-confirm-title"
           onClick={() => {
-            if (!saving) setConfirmAction(null);
+            if (!saving) dismissConfirmation();
           }}
         >
           <div
@@ -1171,7 +1200,7 @@ export default function WorkoutPlayer({
               <button
                 type="button"
                 disabled={saving}
-                onClick={() => setConfirmAction(null)}
+                onClick={dismissConfirmation}
                 className="rounded-xl border px-4 py-2.5 text-sm font-semibold hover:bg-sunken transition-colors min-h-[44px]"
                 style={{ borderColor: 'var(--border-subtle)' }}
               >
@@ -1192,7 +1221,8 @@ export default function WorkoutPlayer({
                   type="button"
                   onClick={() => {
                     forgetSessionDraft();
-                    setConfirmAction(null);
+                    navigationGuardRef.current?.release(backRequestedRef.current);
+                    dismissConfirmation();
                     onClose();
                   }}
                   className="inline-flex items-center justify-center gap-2 rounded-xl bg-rose-600 hover:bg-rose-700 px-4 py-2.5 text-sm font-bold text-white transition-colors min-h-[44px]"

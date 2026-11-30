@@ -6003,3 +6003,88 @@ test('Crear y editar fecha de actividad persiste por cuenta y sobrevive a una re
     db.prepare('DELETE FROM segments WHERE id = ?').run(segmentId);
   } finally { deleteActivity(id); }
 });
+
+test('Atrás durante la rutina solicita confirmación y permite seguir sin perder el historial', async () => {
+  const { guardWorkoutNavigation } = await import('../src/lib/workout-navigation');
+  type Entry = { url: string; state: Record<string, unknown> };
+  const entries: Entry[] = [
+    { url: 'https://bilifit.test/actividades', state: { __NA: true, route: 'historial' } },
+    { url: 'https://bilifit.test/casa', state: { __NA: true, route: 'casa' } },
+  ];
+  let index = 1;
+  const listeners = new Set<() => void>();
+  const moves: number[] = [];
+  const history = {
+    get state() { return entries[index].state; },
+    get length() { return entries.length; },
+    pushState(state: Record<string, unknown>, _unused: string, url: string) {
+      entries.splice(index + 1, entries.length, { url, state }); index++;
+    },
+    go(delta: number) {
+      moves.push(delta);
+      const next = index + delta;
+      if (next < 0 || next >= entries.length) return;
+      index = next; for (const listener of [...listeners]) listener();
+    },
+    back() { this.go(-1); },
+  };
+  const win = {
+    history,
+    location: { get href() { return entries[index].url; } },
+    addEventListener(_name: string, listener: () => void) { listeners.add(listener); },
+    removeEventListener(_name: string, listener: () => void) { listeners.delete(listener); },
+  } as unknown as Pick<Window, 'history' | 'location' | 'addEventListener' | 'removeEventListener'>;
+  let confirmations = 0;
+  const guard = guardWorkoutNavigation(win, () => { confirmations++; });
+  assert.equal(history.state.__NA, true, 'se conservan los datos del router');
+  history.back();
+  assert.equal(confirmations, 1);
+  assert.equal(win.location.href, 'https://bilifit.test/casa');
+  // Cancelar no elimina la protección; otro atrás vuelve a pedir confirmación.
+  history.back();
+  assert.equal(confirmations, 2);
+  assert.equal(win.location.href, 'https://bilifit.test/casa');
+  guard.release(true);
+  assert.equal(moves.at(-1), -2);
+  assert.equal(win.location.href, 'https://bilifit.test/actividades');
+  guard.release(true);
+  assert.equal(listeners.size, 0);
+});
+
+test('Al cerrar o guardar una rutina se retira la protección sin salir de Casa', async () => {
+  const { guardWorkoutNavigation } = await import('../src/lib/workout-navigation');
+  let state: Record<string, unknown> = { __NA: true };
+  let backCalls = 0, goCalls = 0;
+  const listeners = new Set<() => void>();
+  const win = {
+    history: {
+      get state() { return state; }, length: 2,
+      pushState(s: Record<string, unknown>) { state = s; },
+      back() { backCalls++; }, go() { goCalls++; },
+    },
+    location: { href: 'https://bilifit.test/casa' },
+    addEventListener(_name: string, cb: () => void) { listeners.add(cb); },
+    removeEventListener(_name: string, cb: () => void) { listeners.delete(cb); },
+  } as unknown as Pick<Window, 'history' | 'location' | 'addEventListener' | 'removeEventListener'>;
+  const guard = guardWorkoutNavigation(win, () => assert.fail('no debe pedir confirmación al limpiar'));
+  guard.release();
+  guard.release();
+  assert.equal(backCalls, 1);
+  assert.equal(goCalls, 0);
+  assert.equal(listeners.size, 0);
+  const firstPageGuard = guardWorkoutNavigation(win, () => {});
+  firstPageGuard.release(true);
+  assert.equal(backCalls, 2, 'sin página anterior vuelve a la entrada de Casa');
+  assert.equal(goCalls, 0);
+});
+
+test('El reproductor pide confirmación también al cerrar inmediatamente y mientras guarda no descarta', () => {
+  const source = fs.readFileSync(path.join(process.cwd(), 'src/components/WorkoutPlayer.tsx'), 'utf8');
+  const close = source.match(/function handleRequestClose\(\) \{([\s\S]*?)\n  \}/)?.[1] ?? '';
+  assert.match(close, /setConfirmAction\('discard'\)/);
+  assert.doesNotMatch(close, /onClose\(|forgetSessionDraft\(|completedSets|elapsedSec/);
+  assert.match(source, /if \(savingRef\.current\) return;/);
+  assert.match(source, /¿Seguro que quieres salir sin guardar\?/);
+  assert.match(source, /Seguir entrenando/);
+  assert.match(source, /navigationGuardRef\.current\?\.release\(backRequestedRef\.current\)/);
+});
