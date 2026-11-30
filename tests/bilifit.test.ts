@@ -6003,3 +6003,166 @@ test('Crear y editar fecha de actividad persiste por cuenta y sobrevive a una re
     db.prepare('DELETE FROM segments WHERE id = ?').run(segmentId);
   } finally { deleteActivity(id); }
 });
+
+test('Atrás durante la rutina solicita confirmación y permite seguir sin perder el historial', async () => {
+  const { guardWorkoutNavigation } = await import('../src/lib/workout-navigation');
+  type Entry = { url: string; state: Record<string, unknown> };
+  const entries: Entry[] = [
+    { url: 'https://bilifit.test/actividades', state: { __NA: true, route: 'historial' } },
+    { url: 'https://bilifit.test/casa', state: { __NA: true, route: 'casa' } },
+  ];
+  let index = 1;
+  const listeners = new Set<() => void>();
+  const moves: number[] = [];
+  const history = {
+    get state() { return entries[index].state; },
+    get length() { return entries.length; },
+    pushState(state: Record<string, unknown>, _unused: string, url: string) {
+      entries.splice(index + 1, entries.length, { url, state }); index++;
+    },
+    go(delta: number) {
+      moves.push(delta);
+      const next = index + delta;
+      if (next < 0 || next >= entries.length) return;
+      index = next; for (const listener of [...listeners]) listener();
+    },
+    back() { this.go(-1); },
+  };
+  const win = {
+    history,
+    location: { get href() { return entries[index].url; } },
+    addEventListener(_name: string, listener: () => void) { listeners.add(listener); },
+    removeEventListener(_name: string, listener: () => void) { listeners.delete(listener); },
+  } as unknown as Pick<Window, 'history' | 'location' | 'addEventListener' | 'removeEventListener'>;
+  let confirmations = 0;
+  const guard = guardWorkoutNavigation(win, () => { confirmations++; });
+  assert.equal(history.state.__NA, true, 'se conservan los datos del router');
+  history.back();
+  assert.equal(confirmations, 1);
+  assert.equal(win.location.href, 'https://bilifit.test/casa');
+  // Cancelar no elimina la protección; otro atrás vuelve a pedir confirmación.
+  history.back();
+  assert.equal(confirmations, 2);
+  assert.equal(win.location.href, 'https://bilifit.test/casa');
+  guard.release(true);
+  assert.equal(moves.at(-1), -2);
+  assert.equal(win.location.href, 'https://bilifit.test/actividades');
+  guard.release(true);
+  assert.equal(listeners.size, 0);
+});
+
+test('Al cerrar o guardar una rutina se retira la protección sin salir de Casa', async () => {
+  const { guardWorkoutNavigation } = await import('../src/lib/workout-navigation');
+  let state: Record<string, unknown> = { __NA: true };
+  let backCalls = 0, goCalls = 0;
+  const listeners = new Set<() => void>();
+  const win = {
+    history: {
+      get state() { return state; }, length: 2,
+      pushState(s: Record<string, unknown>) { state = s; },
+      back() { backCalls++; }, go() { goCalls++; },
+    },
+    location: { href: 'https://bilifit.test/casa' },
+    addEventListener(_name: string, cb: () => void) { listeners.add(cb); },
+    removeEventListener(_name: string, cb: () => void) { listeners.delete(cb); },
+  } as unknown as Pick<Window, 'history' | 'location' | 'addEventListener' | 'removeEventListener'>;
+  const guard = guardWorkoutNavigation(win, () => assert.fail('no debe pedir confirmación al limpiar'));
+  guard.release();
+  guard.release();
+  assert.equal(backCalls, 1);
+  assert.equal(goCalls, 0);
+  assert.equal(listeners.size, 0);
+  const firstPageGuard = guardWorkoutNavigation(win, () => {});
+  firstPageGuard.release(true);
+  assert.equal(backCalls, 2, 'sin página anterior vuelve a la entrada de Casa');
+  assert.equal(goCalls, 0);
+});
+
+test('El reproductor pide confirmación también al cerrar inmediatamente y mientras guarda no descarta', () => {
+  const source = fs.readFileSync(path.join(process.cwd(), 'src/components/WorkoutPlayer.tsx'), 'utf8');
+  const close = source.match(/function handleRequestClose\(\) \{([\s\S]*?)\n  \}/)?.[1] ?? '';
+  assert.match(close, /setConfirmAction\('discard'\)/);
+  assert.doesNotMatch(close, /onClose\(|forgetSessionDraft\(|completedSets|elapsedSec/);
+  assert.match(source, /if \(savingRef\.current\) return;/);
+  assert.match(source, /¿Seguro que quieres salir sin guardar\?/);
+  assert.match(source, /Seguir entrenando/);
+  assert.match(source, /navigationGuardRef\.current\?\.release\(backRequestedRef\.current\)/);
+});
+
+test('Los ejercicios extra de la sesión mantienen sus series, peso, tiempo y valores previos', async () => {
+  const { createSessionExercise } = await import('../src/lib/session-exercise');
+  const dumbbell = DEFAULT_EXERCISES.find(ex => ex.id === 'ex_db_bench_press');
+  assert.ok(dumbbell);
+  const snapshot = structuredClone(dumbbell);
+  const added = createSessionExercise(dumbbell, { sets: [{ reps: 8, weightKg: 17.5 }] });
+  assert.equal(added.item.exerciseId, dumbbell.id);
+  assert.equal(added.item.perDumbbell, true);
+  assert.equal(added.log.perDumbbell, true);
+  assert.deepEqual(added.rows.reps[0], '8');
+  assert.deepEqual(added.rows.weights[0], '17.5');
+  assert.equal(added.log.sets.length, dumbbell.defaultSets);
+  assert.ok(added.log.sets.every(set => !set.completed));
+  added.item.requiredEquipment.push('material-solo-de-prueba');
+  assert.deepEqual(dumbbell, snapshot, 'no se modifica el catálogo');
+  const timed = createSessionExercise({ ...dumbbell, id: 'extra-temporal', defaultSets: 2, defaultReps: '45 seg', requiredEquipment: [], perDumbbell: false });
+  assert.equal(timed.rows.sets[0].durationSec, 45);
+  assert.equal(timed.rows.sets[0].reps, 1);
+  assert.deepEqual(timed.rows.reps, ['45', '45']);
+  const again = createSessionExercise(dumbbell);
+  assert.notEqual(again.log.sets, added.log.sets, 'ejercicios repetidos tienen series independientes');
+});
+
+test('Añadir ejercicios sólo afecta a la sesión completada, no a la rutina siguiente', async () => {
+  const { createSessionExercise } = await import('../src/lib/session-exercise');
+  const { listRoutines } = await import('../src/lib/db');
+  const base = DEFAULT_EXERCISES.find(ex => ex.id === 'ex_pushup')!;
+  const extra = DEFAULT_EXERCISES.find(ex => ex.id === 'ex_db_bench_press')!;
+  const other = DEFAULT_EXERCISES.find(ex => ex.id !== base.id && ex.id !== extra.id)!;
+  const response = await postRoutinesRoute(new NextRequest('http://localhost/api/routines', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Rutina sesión única', items: [buildRoutineItemFromExercise(base)] }),
+  }));
+  assert.equal(response.status, 201);
+  const routine = (await response.json()).routine;
+  let activityId: string | null = null;
+  try {
+    const originalItems = structuredClone(routine.items);
+    const baseLog = createSessionExercise(base).log;
+    const extraLog = createSessionExercise(extra).log;
+    const notCompleted = createSessionExercise(other).log;
+    baseLog.sets[0] = { reps: 12, weightKg: 0, completed: true };
+    extraLog.sets[0] = { reps: 10, weightKg: 10, completed: true };
+    const done = await postCompleteRoutineRoute(new NextRequest('http://localhost/api/routines/complete', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ routineId: routine.id, title: routine.name, durationSec: 600, strengthLogs: [baseLog, extraLog, notCompleted] }),
+    }));
+    assert.equal(done.status, 201);
+    const saved = (await done.json()).activity;
+    activityId = saved.id;
+    assert.deepEqual(saved.strengthLogs.map((x: { exerciseId: string }) => x.exerciseId), [base.id, extra.id]);
+    assert.equal(saved.totalVolumeKg, 200, 'se incluye el volumen del ejercicio añadido por mancuerna');
+    const stored = listRoutines().find(r => r.id === routine.id)!;
+    assert.deepEqual(stored.items, originalItems, 'el ejercicio adicional no se ha agregado a la rutina');
+    assert.equal(stored.timesCompleted, routine.timesCompleted + 1);
+    const reloaded = getActivityById(saved.id)!;
+    assert.ok(reloaded.strengthLogs.some(x => x.exerciseId === extra.id));
+    const prefill = (await (await getRoutineLastSessionRoute(new NextRequest(`http://localhost/api/routines/last-session?routineId=${routine.id}`))).json()).prefill;
+    assert.ok(prefill.logs[extra.id], 'el historial conserva lo realizado');
+    assert.deepEqual(stored.items.map(i => i.exerciseId), [base.id], 'la siguiente sesión empieza con la rutina original');
+  } finally { if (activityId) deleteActivity(activityId); deleteRoutine(routine.id); }
+});
+
+test('El selector de ejercicios indica que se añaden sólo a la sesión', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ExercisePickerList } = await import('../src/components/ExercisePickerList');
+  const exercise = DEFAULT_EXERCISES[0];
+  const html = renderToStaticMarkup(React.createElement(ExercisePickerList, { exercises: [exercise], occurrences: { [exercise.id]: 1 }, onAdd: () => {}, context: 'sesión' }));
+  assert.match(html, /en sesión ×1/);
+  assert.ok(html.includes(`Añadir ${exercise.name} a la sesión`));
+  const source = fs.readFileSync(path.join(process.cwd(), 'src/components/WorkoutPlayer.tsx'), 'utf8');
+  assert.match(source, /Solo se añaden a esta sesión; la rutina guardada no cambia/);
+  assert.match(source, /setSessionItems\(prev => \[\.\.\.prev, item\]\)/);
+  assert.match(source, /setLogs\(prev => \[\.\.\.prev, log\]\)/);
+  assert.match(source, /Quitar de esta sesión/);
+});

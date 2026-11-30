@@ -18,6 +18,8 @@ interface ExercisePickerListProps {
   maxHeightClass?: string;
   /** Clave del destello del tick para no colisionar entre varios pickers de la página */
   flashScope?: string;
+  /** Contexto usado en la etiqueta accesible y el contador. */
+  context?: 'rutina' | 'sesión';
 }
 
 /**
@@ -34,6 +36,7 @@ export function ExercisePickerList({
   searchPlaceholder = 'Buscar ejercicio por nombre...',
   maxHeightClass = 'max-h-[260px]',
   flashScope = 'picker',
+  context = 'rutina',
 }: ExercisePickerListProps) {
   const [query, setQuery] = useState('');
   const [muscle, setMuscle] = useState<string>('all');
@@ -125,7 +128,7 @@ export function ExercisePickerList({
                     {MUSCLE_LABELS[ex.muscleGroup] ?? ex.muscleGroup} · {ex.defaultSets} ×{' '}
                     {ex.defaultReps}
                     {perDb ? ' · ×2' : ''}
-                    {times > 0 ? ` · en rutina ×${times}` : ''}
+                    {times > 0 ? ` · en ${context} ×${times}` : ''}
                     {!compatible ? ' · falta material' : ''}
                   </span>
                 </span>
@@ -140,7 +143,7 @@ export function ExercisePickerList({
                       ? 'border-emerald-500/60 bg-emerald-500 text-white'
                       : 'border-purple-500/30 bg-purple-600/20 text-purple-700 dark:text-purple-300 hover:bg-purple-600/30'
                   }`}
-                  aria-label={added ? `${ex.name} añadido` : `Añadir ${ex.name} a la rutina`}
+                  aria-label={added ? `${ex.name} añadido` : `Añadir ${ex.name} a la ${context}`}
                 >
                   {added ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
                   {added ? 'Añadido' : 'Añadir'}
