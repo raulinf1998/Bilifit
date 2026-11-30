@@ -21,6 +21,8 @@ import {
   ZoomIn,
 } from 'lucide-react';
 import ImageLightboxModal from '@/components/ImageLightboxModal';
+import { ExercisePickerList } from '@/components/ExercisePickerList';
+import { createSessionExercise } from '@/lib/session-exercise';
 import { TogetherToggleButton } from '@/components/TogetherControl';
 import {
   countPrefilledExercises,
@@ -50,7 +52,7 @@ import {
 } from '@/lib/home-workouts';
 import { formatDurationClock } from '@/lib/metrics';
 import { guardWorkoutNavigation } from '@/lib/workout-navigation';
-import type { RoutineExerciseItem, StrengthSessionPrefill, StrengthSetLog } from '@/types';
+import type { Exercise, RoutineExerciseItem, StrengthSessionPrefill, StrengthSetLog } from '@/types';
 
 export interface LastExerciseLogRef {
   startedAt: string;
@@ -82,6 +84,8 @@ export default function WorkoutPlayer({
   routineId,
   routineName,
   items,
+  exercises,
+  ownedEquipmentIds,
   exerciseImages,
   exercisePerDumbbell,
   lastExerciseLogs,
@@ -93,6 +97,8 @@ export default function WorkoutPlayer({
   routineId?: string;
   routineName: string;
   items: RoutineExerciseItem[];
+  exercises: Exercise[];
+  ownedEquipmentIds?: string[];
   exerciseImages?: Record<string, string | null | undefined>;
   exercisePerDumbbell?: Record<string, boolean>;
   lastExerciseLogs?: Record<string, LastExerciseLogRef>;
@@ -141,6 +147,10 @@ export default function WorkoutPlayer({
   savingRef.current = saving;
   const workoutFileRef = useRef<HTMLInputElement | null>(null);
 
+  // Estos elementos viven únicamente en el reproductor; nunca se envían como
+  // modificación de la rutina, sólo como series completadas de esta sesión.
+  const [sessionItems, setSessionItems] = useState<RoutineExerciseItem[]>(() => items.map(item => ({ ...item, requiredEquipment: [...item.requiredEquipment] })));
+  const [exercisePickerOpen, setExercisePickerOpen] = useState(false);
   const [localExerciseImages, setLocalExerciseImages] = useState<Record<string, string | null>>({});
   const [lightbox, setLightbox] = useState<{
     kind: 'exercise' | 'workout';
@@ -154,11 +164,11 @@ export default function WorkoutPlayer({
   // Series iniciales: las que se hicieron la última vez que se entrenó este mismo
   // tipo de sesión; el resto (y los ejercicios nuevos) mantienen lo que dice la rutina.
   const previousLogs = previousSession?.logs ?? null;
-  const initialRows = items.map((item) => planSetRows(item, previousLogs?.[item.exerciseId]));
+  const initialRows = sessionItems.map((item) => planSetRows(item, previousLogs?.[item.exerciseId]));
   const prefilledExerciseCount = countPrefilledExercises(items, previousLogs);
 
   const [logs, setLogs] = useState<StrengthSetLog[]>(() =>
-    items.map((item, idx) => {
+    sessionItems.map((item, idx) => {
       const perDumbbell = resolveIsPerDumbbell(item, exercisePerDumbbell?.[item.exerciseId]);
       return {
         exerciseId: item.exerciseId,
@@ -397,7 +407,7 @@ export default function WorkoutPlayer({
       prev.map((row, i) => (i === exIdx ? row.map((v, j) => (j === setIdx ? raw : v)) : row))
     );
     const val = Math.max(0, Math.round(parseDecimalInput(raw)));
-    const timed = isTimedReps(items[exIdx]?.reps);
+    const timed = isTimedReps(sessionItems[exIdx]?.reps);
     setLogs((prev) =>
       prev.map((ex, i) => {
         if (i !== exIdx) return ex;
@@ -445,6 +455,22 @@ export default function WorkoutPlayer({
     );
   }
 
+  function addExerciseToSession(exercise: Exercise) {
+    const { item, rows, log } = createSessionExercise(exercise, previousLogs?.[exercise.id]);
+    setSessionItems(prev => [...prev, item]);
+    setLogs(prev => [...prev, log]);
+    setRepsInputs(prev => [...prev, rows.reps]);
+    setWeightInputs(prev => [...prev, rows.weights]);
+  }
+
+  function removeSessionExercise(index: number) {
+    if (index < items.length || !window.confirm('¿Quitar este ejercicio de la sesión de hoy? Se perderán sus series anotadas.')) return;
+    setSessionItems(prev => prev.filter((_, i) => i !== index));
+    setLogs(prev => prev.filter((_, i) => i !== index));
+    setRepsInputs(prev => prev.filter((_, i) => i !== index));
+    setWeightInputs(prev => prev.filter((_, i) => i !== index));
+  }
+
   function addExtraSet(exIdx: number) {
     setLogs((prev) =>
       prev.map((ex, i) => {
@@ -467,7 +493,7 @@ export default function WorkoutPlayer({
   const totalSets = logs.reduce((acc, ex) => acc + ex.sets.length, 0);
   const progressPct = totalSets > 0 ? Math.round((completedSets / totalSets) * 100) : 0;
   const totalVolumeKg = logs.reduce((acc, ex, idx) => {
-    const spec = items[idx];
+    const spec = sessionItems[idx];
     const perDb = resolveIsPerDumbbell(
       { exerciseId: ex.exerciseId, perDumbbell: spec?.perDumbbell ?? ex.perDumbbell },
       exercisePerDumbbell?.[ex.exerciseId]
@@ -725,8 +751,19 @@ export default function WorkoutPlayer({
         )}
 
         <div className="flex-1 overflow-y-auto overscroll-contain p-3 sm:p-5 space-y-4">
+          <section className="rounded-2xl border p-3.5 space-y-3" style={{ borderColor: 'var(--border-subtle)', background: 'var(--bg-card-elevated)' }}>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div><h4 className="text-sm font-bold">Añadir ejercicios al entrenamiento</h4><p className="text-xs mt-1" style={{ color: 'var(--text-muted)' }}>Solo se añaden a esta sesión; la rutina guardada no cambia.</p></div>
+              <button type="button" aria-expanded={exercisePickerOpen} aria-controls="session-exercise-picker" onClick={() => setExercisePickerOpen(open => !open)} className="inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold hover:bg-sunken min-h-[44px]" style={{ borderColor: 'var(--border-subtle)' }}>
+                {exercisePickerOpen ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}{exercisePickerOpen ? 'Cerrar buscador' : 'Añadir ejercicio'}
+              </button>
+            </div>
+            {exercisePickerOpen && <div id="session-exercise-picker">
+              <ExercisePickerList exercises={exercises} ownedEquipmentIds={ownedEquipmentIds} occurrences={sessionItems.reduce<Record<string, number>>((counts, item) => { counts[item.exerciseId] = (counts[item.exerciseId] ?? 0) + 1; return counts; }, {})} onAdd={addExerciseToSession} context="sesión" flashScope="workout-session" emptyHint="No hay ejercicios disponibles que coincidan con la búsqueda." />
+            </div>}
+          </section>
           {logs.map((ex, exIdx) => {
-            const spec = items[exIdx];
+            const spec = sessionItems[exIdx];
             const timed = isTimedReps(spec?.reps);
             const perDb = resolveIsPerDumbbell(
               { exerciseId: ex.exerciseId, perDumbbell: spec?.perDumbbell ?? ex.perDumbbell },
@@ -820,6 +857,7 @@ export default function WorkoutPlayer({
                           <span className="font-bold text-sm sm:text-base leading-snug">
                             {exIdx + 1}. {ex.exerciseName}
                           </span>
+                          {exIdx >= items.length && <span className="rounded-md bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300">Solo esta sesión</span>}
                           {perDb && (
                             <span
                               className="inline-flex items-center rounded-md border border-purple-500/35 bg-purple-500/15 px-2 py-0.5 text-[10px] font-semibold text-purple-700 dark:text-purple-300"
@@ -865,6 +903,7 @@ export default function WorkoutPlayer({
                       </div>
                     </div>
 
+                    {exIdx >= items.length && <button type="button" onClick={() => removeSessionExercise(exIdx)} className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-rose-600 dark:text-rose-400 hover:underline" aria-label={`Quitar ${ex.exerciseName} de esta sesión`}><Trash2 className="h-3.5 w-3.5" /> Quitar de esta sesión</button>}
                     {spec?.notes && (
                       <p className="text-xs leading-relaxed mt-1.5" style={{ color: 'var(--text-secondary)' }}>
                         {spec.notes}

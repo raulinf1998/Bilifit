@@ -6088,3 +6088,81 @@ test('El reproductor pide confirmación también al cerrar inmediatamente y mien
   assert.match(source, /Seguir entrenando/);
   assert.match(source, /navigationGuardRef\.current\?\.release\(backRequestedRef\.current\)/);
 });
+
+test('Los ejercicios extra de la sesión mantienen sus series, peso, tiempo y valores previos', async () => {
+  const { createSessionExercise } = await import('../src/lib/session-exercise');
+  const dumbbell = DEFAULT_EXERCISES.find(ex => ex.id === 'ex_db_bench_press');
+  assert.ok(dumbbell);
+  const snapshot = structuredClone(dumbbell);
+  const added = createSessionExercise(dumbbell, { sets: [{ reps: 8, weightKg: 17.5 }] });
+  assert.equal(added.item.exerciseId, dumbbell.id);
+  assert.equal(added.item.perDumbbell, true);
+  assert.equal(added.log.perDumbbell, true);
+  assert.deepEqual(added.rows.reps[0], '8');
+  assert.deepEqual(added.rows.weights[0], '17.5');
+  assert.equal(added.log.sets.length, dumbbell.defaultSets);
+  assert.ok(added.log.sets.every(set => !set.completed));
+  added.item.requiredEquipment.push('material-solo-de-prueba');
+  assert.deepEqual(dumbbell, snapshot, 'no se modifica el catálogo');
+  const timed = createSessionExercise({ ...dumbbell, id: 'extra-temporal', defaultSets: 2, defaultReps: '45 seg', requiredEquipment: [], perDumbbell: false });
+  assert.equal(timed.rows.sets[0].durationSec, 45);
+  assert.equal(timed.rows.sets[0].reps, 1);
+  assert.deepEqual(timed.rows.reps, ['45', '45']);
+  const again = createSessionExercise(dumbbell);
+  assert.notEqual(again.log.sets, added.log.sets, 'ejercicios repetidos tienen series independientes');
+});
+
+test('Añadir ejercicios sólo afecta a la sesión completada, no a la rutina siguiente', async () => {
+  const { createSessionExercise } = await import('../src/lib/session-exercise');
+  const { listRoutines } = await import('../src/lib/db');
+  const base = DEFAULT_EXERCISES.find(ex => ex.id === 'ex_pushup')!;
+  const extra = DEFAULT_EXERCISES.find(ex => ex.id === 'ex_db_bench_press')!;
+  const other = DEFAULT_EXERCISES.find(ex => ex.id !== base.id && ex.id !== extra.id)!;
+  const response = await postRoutinesRoute(new NextRequest('http://localhost/api/routines', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Rutina sesión única', items: [buildRoutineItemFromExercise(base)] }),
+  }));
+  assert.equal(response.status, 201);
+  const routine = (await response.json()).routine;
+  let activityId: string | null = null;
+  try {
+    const originalItems = structuredClone(routine.items);
+    const baseLog = createSessionExercise(base).log;
+    const extraLog = createSessionExercise(extra).log;
+    const notCompleted = createSessionExercise(other).log;
+    baseLog.sets[0] = { reps: 12, weightKg: 0, completed: true };
+    extraLog.sets[0] = { reps: 10, weightKg: 10, completed: true };
+    const done = await postCompleteRoutineRoute(new NextRequest('http://localhost/api/routines/complete', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ routineId: routine.id, title: routine.name, durationSec: 600, strengthLogs: [baseLog, extraLog, notCompleted] }),
+    }));
+    assert.equal(done.status, 201);
+    const saved = (await done.json()).activity;
+    activityId = saved.id;
+    assert.deepEqual(saved.strengthLogs.map((x: { exerciseId: string }) => x.exerciseId), [base.id, extra.id]);
+    assert.equal(saved.totalVolumeKg, 200, 'se incluye el volumen del ejercicio añadido por mancuerna');
+    const stored = listRoutines().find(r => r.id === routine.id)!;
+    assert.deepEqual(stored.items, originalItems, 'el ejercicio adicional no se ha agregado a la rutina');
+    assert.equal(stored.timesCompleted, routine.timesCompleted + 1);
+    const reloaded = getActivityById(saved.id)!;
+    assert.ok(reloaded.strengthLogs.some(x => x.exerciseId === extra.id));
+    const prefill = (await (await getRoutineLastSessionRoute(new NextRequest(`http://localhost/api/routines/last-session?routineId=${routine.id}`))).json()).prefill;
+    assert.ok(prefill.logs[extra.id], 'el historial conserva lo realizado');
+    assert.deepEqual(stored.items.map(i => i.exerciseId), [base.id], 'la siguiente sesión empieza con la rutina original');
+  } finally { if (activityId) deleteActivity(activityId); deleteRoutine(routine.id); }
+});
+
+test('El selector de ejercicios indica que se añaden sólo a la sesión', async () => {
+  const React = await import('react');
+  const { renderToStaticMarkup } = await import('react-dom/server');
+  const { ExercisePickerList } = await import('../src/components/ExercisePickerList');
+  const exercise = DEFAULT_EXERCISES[0];
+  const html = renderToStaticMarkup(React.createElement(ExercisePickerList, { exercises: [exercise], occurrences: { [exercise.id]: 1 }, onAdd: () => {}, context: 'sesión' }));
+  assert.match(html, /en sesión ×1/);
+  assert.ok(html.includes(`Añadir ${exercise.name} a la sesión`));
+  const source = fs.readFileSync(path.join(process.cwd(), 'src/components/WorkoutPlayer.tsx'), 'utf8');
+  assert.match(source, /Solo se añaden a esta sesión; la rutina guardada no cambia/);
+  assert.match(source, /setSessionItems\(prev => \[\.\.\.prev, item\]\)/);
+  assert.match(source, /setLogs\(prev => \[\.\.\.prev, log\]\)/);
+  assert.match(source, /Quitar de esta sesión/);
+});

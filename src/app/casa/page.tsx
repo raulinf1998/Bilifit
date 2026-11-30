@@ -1816,6 +1816,8 @@ export default function HomeWorkoutsPage() {
           routineId={activeWorkout.routineId}
           routineName={activeWorkout.name}
           items={activeWorkout.items}
+          exercises={exercises}
+          ownedEquipmentIds={equipment.filter(item => item.owned).map(item => item.id)}
           exerciseImages={exerciseImagesMap}
           exercisePerDumbbell={exercisePerDumbbellMap}
           lastExerciseLogs={lastExerciseLogs}
